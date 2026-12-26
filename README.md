@@ -45,7 +45,16 @@ Enable **Associate .apk files** in settings, then double-click an APK. See
 - `.desktop` launchers with icons extracted from the APK.
 - One window per app, native keyboard and mouse input.
 - Three backends, selectable with `apkstart --backend <id>`.
-- Configurable DNS presets: domestic, Cloudflare, Google, or off.
+- One list for everything: `apkstart sync` adopts apps installed inside the
+  container (Uptodown, F-Droid stores) with records, desktop launchers, force
+  stop and uninstall, so nothing is installed-but-invisible.
+- Developer workflow without adb: `apkstart info <apk>` for an offline summary
+  before installing, `apkstart logs <app>` to read a crash, and file-manager
+  clicks that install straight into a visible window.
+- ARM-only games run on the Waydroid container through the libndk translation
+  layer (`apkstart init --backend waydroid --arm`); installing an ARM-only app
+  without it explains the crash and the fix instead of failing silently.
+- Configurable DNS presets: host resolver (default), domestic, Cloudflare or Google.
 - APK v2 signature verification and update-signer checks (`apkstart verify`).
 - Shared folder sync between `~/ApkStartShared` and `/sdcard/ApkStartShared`.
 - Hardware preflight, driver patches and periodic auto-check with one-click fixes.
