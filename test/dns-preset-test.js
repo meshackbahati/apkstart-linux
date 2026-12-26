@@ -16,7 +16,7 @@ function test(name, fn) {
 
 console.log('\n[emulator.js DNS 预设]');
 
-test('国内预设是默认的阿里 / 腾讯公共 DNS', () => {
+test('cn 预设返回阿里 / 腾讯公共 DNS（显式选择时）', () => {
   assert.equal(DNS_PRESETS.cn, '223.5.5.5,119.29.29.29');
   assert.equal(dnsServersFor({ engine: { dnsPreset: 'cn' } }), DNS_PRESETS.cn);
 });
@@ -30,18 +30,18 @@ test('off 不返回任何地址， guest 继续使用主机 DNS', () => {
   assert.equal(dnsServersFor({ engine: { dnsPreset: 'off' } }), '');
 });
 
-test('老配置 fastDns=false 视为关闭，fastDns=true 视为国内预设', () => {
+test('老配置只有 fastDns 时按主机解析器处理，公共 DNS 不再是隐式默认', () => {
   assert.equal(dnsServersFor({ engine: { fastDns: false } }), '');
-  assert.equal(dnsServersFor({ engine: { fastDns: true } }), DNS_PRESETS.cn);
+  assert.equal(dnsServersFor({ engine: { fastDns: true } }), '');
 });
 
-test('未知预设安全回落到国内预设，不会因为拼写错误关掉网络加速', () => {
-  assert.equal(dnsServersFor({ engine: { dnsPreset: 'typo' } }), DNS_PRESETS.cn);
+test('未知预设安全回落到主机解析器，不会让应用离线', () => {
+  assert.equal(dnsServersFor({ engine: { dnsPreset: 'typo' } }), '');
 });
 
-test('配置缺失时仍返回国内预设', () => {
-  assert.equal(dnsServersFor(undefined), DNS_PRESETS.cn);
-  assert.equal(dnsServersFor({}), DNS_PRESETS.cn);
+test('配置缺失时回落到主机解析器：它是唯一在所有网络环境都可用的默认', () => {
+  assert.equal(dnsServersFor(undefined), '');
+  assert.equal(dnsServersFor({}), '');
 });
 
 console.log(`\n结果：${passed} 通过，${failed} 失败\n`);

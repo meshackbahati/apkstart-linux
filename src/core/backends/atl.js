@@ -112,6 +112,18 @@ class AtlClient {
   async uninstall(pkg) { return this.backend.uninstallApp(pkg); }
   async disposeInput() { /* no persistent shell */ }
 
+  // ATL has no PackageManager: applications only exist because ApkStart
+  // installed them, so the tracked records are the whole universe and
+  // container adoption (apps:sync) finds nothing new to adopt.
+  async listPackages() {
+    const st = this.backend.deps.store;
+    const apps = st && st.getApps ? st.getApps() : [];
+    return apps.map((a) => a.package);
+  }
+
+  /** No device filesystem to pull from; the launch dir copy is already local. */
+  async pull() { return ''; }
+
   // The shared install and launch flow was written for an adb device. ATL has
   // no device, so the device-only steps below are answered locally: no-ops
   // where there is nothing to configure, and real answers where ATL has one.

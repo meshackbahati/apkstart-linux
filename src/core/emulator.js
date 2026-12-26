@@ -39,17 +39,18 @@ const DNS_PRESETS = {
 
 /**
  * Resolve the DNS servers to pass to the emulator, preserving compatibility
- * with configurations written before dnsPreset existed. An unknown preset is
- * treated as the default rather than silently disabling acceleration, because
- * the alternative would degrade first-boot networking for every upgraded user.
+ * with configurations written before dnsPreset existed. The default is the
+ * host resolver (empty string), because it is the only preset that works
+ * wherever the host itself has working DNS; the regional presets stay
+ * available as explicit choices. An unknown preset falls back to the host
+ * resolver for the same reason, since a resolver that cannot be reached
+ * from the user's network leaves every application offline.
  */
 function dnsServersFor(settings) {
   const eng = settings && settings.engine;
-  if (!eng) return DNS_PRESETS.cn;
-  if (eng.dnsPreset === undefined || eng.dnsPreset === null) {
-    return eng.fastDns === false ? '' : DNS_PRESETS.cn;
-  }
-  return DNS_PRESETS[eng.dnsPreset] ?? DNS_PRESETS.cn;
+  if (!eng) return '';
+  if (eng.dnsPreset === undefined || eng.dnsPreset === null) return '';
+  return DNS_PRESETS[eng.dnsPreset] ?? '';
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

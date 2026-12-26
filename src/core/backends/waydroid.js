@@ -83,6 +83,7 @@ class WaydroidBackend extends Backend {
     this._startedByUs = false;
     this.adbPath = deps.adbPath || '';
     this.serial = SERIAL;
+    this.network = null;
     this.controls = deps.gameControls || new GameControls();
   }
 
@@ -125,6 +126,44 @@ class WaydroidBackend extends Backend {
     if (!unfreeze.ok) this.run('waydroid', ['app', 'launch', 'com.android.launcher3'], { timeout: 15000 });
   }
 
+  /**
+   * Probe in-guest connectivity through adb. A container whose networking is
+   * broken on the host side (forwarding disabled, missing NAT rules for
+   * waydroid0, a dead waydroid-container service) still launches applications
+   * normally, and the only symptom the user sees is every application
+   * reporting that it is offline, which is why the probe runs on every ensure.
+   */
+  async checkNetwork(onLog = () => {}) {
+    if (!this.adbPath || !this._running) return { ok: true, skipped: true };
+    const ping = (host) => {
+      const r = this.run(this.adbPath, ['-s', this.serial, 'shell', `ping -c 1 -W 3 ${host}`], { timeout: 12000 });
+      const m = /(\d+)\s+packets transmitted,\s+(\d+)\s+received/.exec(String(r.stdout || ''));
+      if (m) return Number(m[2]) >= 1;
+      return !!r.ok && !/unknown|not found|error/i.test(String(r.stderr || ''));
+    };
+    const routed = ping('8.8.8.8');
+    if (!routed) {
+      const detail = 'The Android container has no internet access. '
+        + 'Fix it on the host with: sudo systemctl restart waydroid-container, '
+        + 'then start a session again; if it stays offline, check that '
+        + 'net.ipv4.ip_forward=1 and that the firewall forwards waydroid0.';
+      onLog(detail);
+      this.network = { ok: false, detail };
+      return this.network;
+    }
+    const resolved = ping('cloudflare.com');
+    if (!resolved) {
+      const detail = 'The Android container reaches the internet but DNS name '
+        + 'resolution fails inside it. Restart the host service with '
+        + 'sudo systemctl restart waydroid-container.';
+      onLog(detail);
+      this.network = { ok: false, dns: false, detail };
+      return this.network;
+    }
+    this.network = { ok: true };
+    return this.network;
+  }
+
   async ensure({ onLog = () => {} } = {}) {
     await this._unfreezeIfNeeded(onLog);
     const check = await this.check();
@@ -153,13 +192,23 @@ class WaydroidBackend extends Backend {
       text = `${connected.stdout}${connected.stderr}`;
     }
     if (!/connected|already connected/i.test(text)) {
-      return { ok: false, error: `adb connect failed: ${text.trim()}` };
+      // A frozen or wedged container ignores its address entirely ("No route
+      // to host"), and the only visible symptom is every application refusing
+      // to open. Name the state and its fix instead of a raw connect error.
+      const unreachable = /no route to host|unreachable|timed?\s?out|connection refused/i.test(text);
+      const hint = unreachable
+        ? '. The Android container is frozen or wedged. Start the launcher once '
+          + '(waydroid app launch com.android.launcher3); if it stays unreachable, '
+          + 'run: sudo systemctl restart waydroid-container, then start the session again'
+        : '';
+      return { ok: false, error: `adb connect failed: ${text.trim()}${hint}`, needs: 'session' };
     }
     const serial = detectSerial(this.run, adbPath);
     this.adbPath = adbPath;
     this._running = true;
     this.serial = serial;
-    return { ok: true, serial, adbPath, reused: true, engine: 'waydroid' };
+    const network = await this.checkNetwork(onLog);
+    return { ok: true, serial, adbPath, reused: true, engine: 'waydroid', network };
   }
 
   _findAdb() {
@@ -188,16 +237,41 @@ class WaydroidBackend extends Backend {
 
   async hideWindow() { return null; }
 
+  /**
+   * Whether the running container can execute ARM code, which the x86_64
+   * Waydroid image cannot do on its own: it needs the libndk_translation
+   * native bridge (installed by `apkstart init --backend waydroid --arm`).
+   * Returns null when the container is not reachable through adb.
+   */
+  hasArmTranslation() {
+    if (!this.adbPath || !this._running) return null;
+    const r = this.run(this.adbPath, ['-s', this.serial, 'shell', 'getprop ro.product.cpu.abilist'], { timeout: 8000 });
+    return /arm/i.test(String(r.stdout || ''));
+  }
+
   /** Launch an application as a native Waydroid window. */
   async launchApp(pkg) {
     if (!/^[A-Za-z][\w.]*$/.test(String(pkg || ''))) return { ok: false, error: 'invalid package' };
+    const app = this.deps.store && this.deps.store.getApp ? this.deps.store.getApp(pkg) : null;
+    // ARM-only games on a container without the native bridge crash the instant
+    // Unity loads libmain.so, in a loop the user can only see as "the game will
+    // not open". Say it once, with the fix, instead of letting it die silently.
+    const armOnly = !!(app && Array.isArray(app.abis) && app.abis.length
+      && !app.abis.some((a) => /x86/i.test(a)));
+    if (armOnly && this.hasArmTranslation() === false) {
+      return {
+        ok: false,
+        error: 'This application ships ARM-only native libraries and this Waydroid container '
+          + 'has no ARM translation, so it cannot run. Install it once with: '
+          + 'apkstart init --backend waydroid --arm',
+      };
+    }
     const child = spawn('waydroid', ['app', 'launch', pkg], {
       stdio: 'ignore', detached: true, env: process.env,
     });
     child.on('error', () => {});
     child.unref();
     // Only applications explicitly marked as touch-controlled get key capture.
-    const app = this.deps.store && this.deps.store.getApp ? this.deps.store.getApp(pkg) : null;
     const settings = this.deps.store && this.deps.store.getSettings ? this.deps.store.getSettings() : null;
     const wanted = app ? app.touchControls === true : false;
     const globalWanted = !!(settings && settings.input && settings.input.touchControls);
@@ -243,7 +317,11 @@ class WaydroidBackend extends Backend {
   usage() { return { total: 0, items: [{ label: 'Waydroid container', size: 0 }] }; }
 
   diagnose() {
-    return { backend: this.id, serial: this.serial, adbPath: this.adbPath, startedByUs: this._startedByUs };
+    return {
+      backend: this.id, serial: this.serial, adbPath: this.adbPath,
+      startedByUs: this._startedByUs, network: this.network || null,
+      armTranslation: this.hasArmTranslation(),
+    };
   }
 }
 

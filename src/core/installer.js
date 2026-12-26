@@ -275,10 +275,21 @@ class Installer {
       // 零配置 ARM 兼容：先看「当前这台运行时」有没有翻译能力，而不是看镜像文件在不在磁盘上。
       // 复用了旧版本/旧快照拉起、没开翻译层的模拟器时，playImageInfo().ok 也是 true，
       // 光靠它会漏掉，于是装到一半才报 NO_MATCHING_ABIS。这里提前切一次，省掉那段白等。
+      // Waydroid 后端是另一回事：镜像不能切，ARM 能力来自容器里的 native bridge
+      // （libndk_translation）。切兼容镜像那条路对它完全无效 —— 会白下载 1.5GB 的
+      // 模拟器镜像、停掉会话再原样拉起来。所以 Waydroid 只提示怎么装翻译层。
       if (isArmOnly(meta) && await runningHasArm(rt.client) === false) {
-        onProgress({ stage: 'runtime', message: '这个应用只有 ARM 库，正在切换到兼容镜像…' });
-        await this.ensureCompatImage(onProgress);
-        rt = await this.switchToCompat(onProgress);
+        if (this.runtime.backendId === 'waydroid') {
+          onProgress({
+            stage: 'runtime',
+            message: '这个应用只有 ARM 库；当前 Waydroid 容器没有 ARM 转译层，'
+              + '游戏会闪退。运行一次：apkstart init --backend waydroid --arm 安装转译层。',
+          });
+        } else {
+          onProgress({ stage: 'runtime', message: '这个应用只有 ARM 库，正在切换到兼容镜像…' });
+          await this.ensureCompatImage(onProgress);
+          rt = await this.switchToCompat(onProgress);
+        }
       }
       return await this.finishInstall(rt, meta, filePath, bundle, onProgress, { signerHash, atlCompat });
     } finally {
@@ -301,8 +312,18 @@ class Installer {
       // 再去猜 playImageInfo()。以前用 `!playImageInfo().ok` 当开关，镜像文件明明在磁盘上
       // 却复用了无翻译的旧模拟器时，重试被跳过、直接抛错，可界面还照旧显示
       // 「正在自动切换兼容镜像后重试」，于是出现「红色安装失败 + 文案说正在重试」的怪事。
-      // 现在无条件切一次：错误本身就是重试理由。
+      // 现在无条件切一次：错误本身就是重试理由。（Waydroid 例外：见下方分支。）
       if (e.code === 'NO_MATCHING_ABIS') {
+        if (this.runtime.backendId === 'waydroid') {
+          // Waydroid 没有镜像可切；重装一遍必然还是这个结果。直接说怎么修。
+          const err = new Error(
+            `${meta.label} 只有 ARM 库，而当前 Waydroid 容器没有 ARM 转译层。`
+            + '运行一次：apkstart init --backend waydroid --arm 安装转译层，然后重装这个应用。',
+          );
+          err.code = 'NO_MATCHING_ABIS';
+          err.needsArmTranslation = true;
+          throw err;
+        }
         onProgress({ stage: 'runtime', message: '这个应用只有 ARM 库，正在切换到兼容镜像后重装…' });
         await this.ensureCompatImage(onProgress);
         const rt2 = await this.switchToCompat(onProgress);
@@ -428,6 +449,108 @@ class Installer {
 
     onProgress({ stage: 'done', message: `${app.label} 安装完成`, app });
     return { app, warnings, engine: rt.engine };
+  }
+
+  /**
+   * Adopt applications installed inside the Android container (from
+   * in-container stores such as Uptodown or F-Droid) into ApkStart's records.
+   * Each adopted application gets a record with its real label, icon and
+   * ABIs parsed offline from the installed base APK, the launch entry resolved
+   * from the system, and a desktop launcher, so that everything installed on
+   * the device is visible, launchable, stoppable and removable from one place.
+   */
+  async adoptContainerApps(onLog = () => {}) {
+    const rt = await this.runtime.ensure({ onLog: (m) => onLog(m) });
+    if (!rt.ok) return { ok: false, error: rt.error || 'runtime unavailable', adopted: [], skipped: [] };
+    const client = rt.client;
+    const packages = await client.listPackages().catch(() => []);
+    if (!packages.length) return { ok: false, error: 'no third-party packages found in the container', adopted: [], skipped: [] };
+    const known = new Set(store.getApps().map((a) => a.package));
+    const adopted = [];
+    const skipped = [];
+    const tmp = path.join(os.tmpdir(), 'apkstart-adopt');
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.mkdirSync(tmp, { recursive: true });
+    try {
+      for (const pkg of packages) {
+        if (known.has(pkg)) continue;
+        // Platform plumbing (launchers, input methods) is not a user application.
+        if (/launcher|inputmethod|keyboard|pinyin|\.gms$|^com\.android\.|^org\.lineageos\./i.test(pkg)) continue;
+        // eslint-disable-next-line no-await-in-loop
+        const pmOut = await client.shell(`pm path ${pkg}`).catch(() => '');
+        const baseApk = String(pmOut || '').split('\n').map((l) => l.trim())
+          .filter((l) => /^package:/.test(l)).map((l) => l.replace(/^package:/, ''))
+          .find((p) => /base\.apk$/.test(p));
+        if (!baseApk) { skipped.push(pkg); continue; }
+        const local = path.join(tmp, 'base.apk');
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          await client.pull(baseApk, local);
+          // eslint-disable-next-line no-await-in-loop
+          const meta = parseApk(local);
+          let activity = meta.launchActivity;
+          try {
+            client.clearLauncherCache?.(pkg);
+            // eslint-disable-next-line no-await-in-loop
+            const resolved = await client.resolveLauncher(pkg);
+            if (resolved) activity = resolved;
+          } catch (_) { /* keep the manifest entry */ }
+          let iconPath = null;
+          if (meta.iconPng) {
+            try {
+              iconPath = store.iconPath(pkg);
+              fs.writeFileSync(iconPath, meta.iconPng);
+            } catch (_) { /* an icon is cosmetic, not required */ }
+          }
+          const app = {
+            package: pkg,
+            label: meta.label || pkg,
+            versionName: meta.versionName,
+            versionCode: meta.versionCode,
+            activity,
+            abis: meta.abis,
+            minSdk: meta.minSdk,
+            sizeBytes: meta.sizeBytes,
+            iconPath,
+            icoPath: null,
+            // No local APK backup: the application is already installed in the
+            // container, and this record exists to manage it, not to reinstall it.
+            apkPath: null,
+            bundle: false,
+            adopted: true,
+            accent: accentOf(pkg),
+            installedAt: Date.now(),
+            updatedAt: Date.now(),
+            launchCount: 0,
+            lastLaunchAt: 0,
+            shortcutPath: null,
+            bounds: null,
+            orientation: meta.orientation || null,
+            pinned: false,
+            permGranted: true,
+            signer: null,
+            atlCompat: null,
+          };
+          store.upsertApp(app);
+          if (store.getSettings().createShortcutOnInstall) {
+            try {
+              app.shortcutPath = this.createShortcut(app);
+              store.upsertApp({ package: pkg, shortcutPath: app.shortcutPath });
+            } catch (_) { /* a launcher is optional */ }
+          }
+          adopted.push(app);
+          onLog(`Adopted ${app.label} (${pkg})`);
+        } catch (e) {
+          skipped.push(pkg);
+          onLog(`Skipped ${pkg}: ${e && e.message ? e.message : 'could not parse the installed APK'}`);
+        } finally {
+          try { fs.rmSync(local, { force: true }); } catch (_) { /* ignore */ }
+        }
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+    return { ok: true, adopted, skipped };
   }
 
   createShortcut(app) {

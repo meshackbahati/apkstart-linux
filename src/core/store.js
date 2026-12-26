@@ -86,7 +86,9 @@ const DEFAULT_SETTINGS = {
     // VPN / 公司网 / 某些运营商下解析会拖到几百毫秒，视频类应用首屏会明显发卡。
     // dnsPreset 是 0.6.4 起的新设置（cn / cloudflare / google / off）；fastDns
     // 保留给旧配置，缺失 dnsPreset 时按它推导，因此升级不需要迁移脚本。
-    dnsPreset: 'cn',
+    // 默认 off（主机解析器）：它是唯一在所有网络环境都可用的选择——
+    // 区域性公共 DNS 在它的服务区之外解析会超时，应用表现为「无网络」。
+    dnsPreset: 'off',
     fastDns: true,
     // Guest system language. The Linux build defaults to the image's native
     // English so application menus are not Chinese; set zh-CN to restore the

@@ -103,6 +103,90 @@ function makeBackend(overrides = {}) {
     assert.equal(r.ok, false);
   });
 
+  await test('ensure verifies in-guest connectivity and reports it online', async () => {
+    const { backend } = makeBackend({
+      replies: { 'ping': { ok: true, stdout: '1 packets transmitted, 1 received, 0% loss\n', stderr: '' } },
+    });
+    const r = await backend.ensure();
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.network, { ok: true });
+    assert.equal(backend.diagnose().network.ok, true);
+  });
+
+  await test('ensure reports offline when no ping reply comes back', async () => {
+    const { backend } = makeBackend({
+      replies: { 'ping': { ok: true, stdout: '1 packets transmitted, 0 received, 100% loss\n', stderr: '' } },
+    });
+    const logs = [];
+    const r = await backend.ensure({ onLog: (m) => logs.push(m) });
+    assert.equal(r.ok, true);
+    assert.equal(r.network.ok, false);
+    assert.ok(/no internet access/i.test(r.network.detail));
+    assert.ok(logs.some((m) => /no internet access/i.test(m)));
+  });
+
+  await test('ensure reports a DNS failure when the IP ping works but names do not', async () => {
+    const { backend } = makeBackend({
+      replies: {
+        'ping -c 1 -W 3 8.8.8.8': { ok: true, stdout: '1 packets transmitted, 1 received, 0% loss\n', stderr: '' },
+        'ping -c 1 -W 3 cloudflare.com': { ok: false, stdout: 'ping: unknown host cloudflare.com\n', stderr: '' },
+      },
+    });
+    const r = await backend.ensure();
+    assert.equal(r.ok, true);
+    assert.equal(r.network.ok, false);
+    assert.equal(r.network.dns, false);
+  });
+
+  await test('network check is skipped when adb was never connected', async () => {
+    const { backend } = makeBackend();
+    const r = await backend.checkNetwork();
+    assert.deepEqual(r, { ok: true, skipped: true });
+  });
+
+  await test('hasArmTranslation reads the container ABI list through adb', async () => {
+    const { backend } = makeBackend({
+      replies: { 'getprop ro.product.cpu.abilist': { ok: true, stdout: 'x86_64,x86,arm64-v8a,armeabi-v7a\n', stderr: '' } },
+    });
+    await backend.ensure();
+    assert.equal(backend.hasArmTranslation(), true);
+    assert.equal(backend.diagnose().armTranslation, true);
+  });
+
+  await test('launchApp blocks an ARM-only app when the container has no translation', async () => {
+    const app = { package: 'com.example.game', abis: ['arm64-v8a', 'armeabi-v7a'], touchControls: false };
+    const store = { getApp: () => app, getSettings: () => ({}) };
+    const { backend } = makeBackend({
+      replies: { 'getprop ro.product.cpu.abilist': { ok: true, stdout: 'x86_64,x86\n', stderr: '' } },
+    });
+    backend.deps.store = store;
+    await backend.ensure(); // the real flow always ensures before launching
+    const r = await backend.launchApp('com.example.game');
+    assert.equal(r.ok, false);
+    assert.match(r.error, /ARM translation/);
+  });
+
+  await test('launchApp allows an ARM-only app once translation is present', async () => {
+    const app = { package: 'com.example.game', abis: ['arm64-v8a'], touchControls: false };
+    const store = { getApp: () => app, getSettings: () => ({}) };
+    const { backend } = makeBackend({
+      replies: { 'getprop ro.product.cpu.abilist': { ok: true, stdout: 'x86_64,x86,arm64-v8a\n', stderr: '' } },
+    });
+    backend.deps.store = store;
+    const r = await backend.launchApp('com.example.game');
+    assert.equal(r.ok, true);
+  });
+
+  await test('launchApp does not probe ARM for apps with x86 libraries', async () => {
+    const app = { package: 'org.fdroid.fdroid', abis: ['arm64-v8a', 'x86_64'], touchControls: false };
+    const store = { getApp: () => app, getSettings: () => ({}) };
+    const { backend, calls } = makeBackend();
+    backend.deps.store = store;
+    const r = await backend.launchApp('org.fdroid.fdroid');
+    assert.equal(r.ok, true);
+    assert.ok(!calls.some((c) => c.includes('abilist')), 'the ABI probe must not run for x86 apps');
+  });
+
   console.log('\n[Backend registry]');
 
   await test('explicit selection returns Waydroid; without Waydroid the default is builtin', () => {
