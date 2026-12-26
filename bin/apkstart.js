@@ -20,6 +20,45 @@ const { Installer } = require(path.join(ROOT, 'src/core/installer'));
 const { parseApk } = require(path.join(ROOT, 'src/core/apk'));
 const setup = require(path.join(ROOT, 'src/core/setup'));
 
+/** Append one line to the CLI log so a click-launched install is never silent. */
+function logCli(line) {
+  try {
+    const { append } = require(path.join(ROOT, 'src/core/logfile'));
+    append(path.join(store.DATA_DIR, 'logs', 'cli.log'), `${new Date().toISOString()} ${line}`, 512);
+  } catch (_) { /* logging must never break the install */ }
+}
+
+/**
+ * Desktop notification for installs launched from a file manager, where there
+ * is no terminal and stdout is discarded. A no-op when a terminal is attached.
+ */
+function desktopNotify(title, body) {
+  if (process.stdout.isTTY) return;
+  try {
+    const { spawnSync } = require('child_process');
+    spawnSync('notify-send', ['-a', 'ApkStart', title, body], { timeout: 5000, stdio: 'ignore' });
+  } catch (_) { /* notify-send is optional */ }
+}
+
+/**
+ * Hand a click-launched install to the graphical interface, which shows a
+ * window, progress and error toasts. Resolves false when no Electron runtime
+ * is available, in which case the caller stays headless.
+ */
+function delegateToGui(files) {
+  return new Promise((resolve) => {
+    const electron = path.join(ROOT, 'node_modules', 'electron', 'dist',
+      process.platform === 'win32' ? 'electron.exe' : 'electron');
+    if (!fs.existsSync(electron)) { resolve(false); return; }
+    try {
+      const { spawn } = require('child_process');
+      const child = spawn(electron, [ROOT, ...files], { detached: true, stdio: 'ignore', env: process.env });
+      child.on('error', () => resolve(false));
+      child.on('spawn', () => { child.unref(); resolve(true); });
+    } catch (_) { resolve(false); }
+  });
+}
+
 function context() {
   const desktop = process.env.XDG_DESKTOP_DIR
     || (process.platform === 'win32' ? path.join(os.homedir(), 'Desktop') : path.join(os.homedir(), 'Desktop'));
@@ -42,10 +81,17 @@ function make() {
 function findApp(name) {
   const key = String(name || '').toLowerCase();
   const apps = store.getApps();
-  return apps.find((a) => a.package === name)
+  const app = apps.find((a) => a.package === name)
     || apps.find((a) => String(a.label || '').toLowerCase() === key)
     || apps.find((a) => String(a.label || '').toLowerCase().includes(key))
     || apps.find((a) => String(a.package || '').toLowerCase().includes(key)) || null;
+  if (app) return app;
+  // A raw package name works even when the application was installed inside the
+  // container and never adopted: management must reach everything installed.
+  if (/^[a-zA-Z][\w]*(\.[\w]+)+$/.test(String(name || ''))) {
+    return { package: name, label: name, adopted: true };
+  }
+  return null;
 }
 
 const HELP = `ApkStart - run Android applications on the Linux desktop
@@ -55,13 +101,25 @@ Usage:
                                         (--force installs even if ATL reports it cannot run)
   apkstart --version                    print the version
   apkstart --list                       list installed applications
+  apkstart sync                         adopt apps installed inside the
+                                        container (stores like Uptodown):
+                                        record, desktop launcher, manage
+  apkstart info <file.apk>              offline summary: package, version,
+                                        ABIs, ARM-only, signature
+  apkstart logs <app>                   stream the app's logcat (crashes
+                                        become readable without adb)
   apkstart --game <app>                 launch a game with the universal controller
   apkstart <app>                        launch by name or package
   apkstart --launch <app>               same as above
   apkstart --stop <app>                 stop a running application
   apkstart --uninstall <app>            remove an application, its data and its launchers
   apkstart --backend <builtin|waydroid|atl> select the runtime backend
-  apkstart init [--backend <id>]        install and configure that backend
+  apkstart init [--backend <id>] [--gapps] [--arm]
+                                        install and configure that backend;
+                                        --gapps (waydroid) installs the Google
+                                        Play services system image; --arm
+                                        installs ARM translation so ARM-only
+                                        games run on the x86_64 container
   apkstart init --check                 report what is installed
   apkstart install                      install apkstart globally and initialise
   apkstart --start-runtime              start the selected runtime now
@@ -82,18 +140,37 @@ async function install(argv) {
   const force = argv.includes('--force');
   const files = argv.filter((a) => a !== '--force');
   if (!files.length) throw new Error('--install needs at least one APK path');
-  const { installer } = make();
-  for (const raw of files) {
-    const file = path.resolve(raw.replace(/^~/, os.homedir()));
+  const resolved = files.map((raw) => path.resolve(raw.replace(/^~/, os.homedir())));
+  for (const file of resolved) {
     if (!fs.existsSync(file)) throw new Error(`APK not found: ${file}`);
+  }
+  // A file-manager click has no terminal: stdout and stderr are discarded, so
+  // a 30-90 second install or any failure looks like "nothing happens". Give
+  // the job to the GUI, and only fall back to the headless run below.
+  if (!process.stdout.isTTY) {
+    logCli(`install (click) ${resolved.map((f) => path.basename(f)).join(' ')}`);
+    if (await delegateToGui(resolved)) return undefined;
+    logCli('GUI unavailable; running headless install');
+  }
+  const { installer } = make();
+  for (const file of resolved) {
     process.stdout.write(`Installing ${path.basename(file)}\n`);
     // eslint-disable-next-line no-await-in-loop
     const meta = parseApk(file);
-    await installer.install(file, (p) => {
-      if (p && p.message) process.stdout.write(`  ${p.message}\n`);
-    }, { force });
-    process.stdout.write(`Installed ${meta.package}\n`);
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      await installer.install(file, (p) => {
+        if (p && p.message) process.stdout.write(`  ${p.message}\n`);
+      }, { force });
+      process.stdout.write(`Installed ${meta.package}\n`);
+      desktopNotify('APK installed', `${meta.label || meta.package} is ready`);
+    } catch (e) {
+      logCli(`install failed: ${e && e.message}`);
+      desktopNotify('APK install failed', String((e && e.message) || e).slice(0, 120));
+      throw e;
+    }
   }
+  return undefined;
 }
 
 async function launch(name) {
@@ -137,6 +214,68 @@ async function uninstall(name) {
   process.stdout.write(`Uninstalled ${app.label || app.package} (${app.package})\n`);
 }
 
+/**
+ * Adopt applications installed inside the container (for example from the
+ * Uptodown or F-Droid stores running in Android) so they appear in the list,
+ * get desktop launchers and become stoppable and removable.
+ */
+async function sync() {
+  const { installer } = make();
+  const r = await installer.adoptContainerApps((m) => process.stdout.write(`  ${m}\n`));
+  if (!r.ok) throw new Error(r.error || 'sync failed');
+  process.stdout.write(`${r.adopted.length} adopted, ${r.skipped.length} skipped\n`);
+  for (const a of r.adopted) process.stdout.write(`  ${a.package}\t${a.label}\n`);
+  return undefined;
+}
+
+/** Offline APK summary for developers: one command before installing anything. */
+async function info(file) {
+  const target = path.resolve(String(file).replace(/^~/, os.homedir()));
+  if (!fs.existsSync(target)) throw new Error(`APK not found: ${target}`);
+  const meta = parseApk(target);
+  const armOnly = !!(meta.abis && meta.abis.length && !meta.abis.some((a) => /x86/i.test(a)));
+  const lines = [
+    `package:      ${meta.package}`,
+    `label:        ${meta.label}`,
+    `version:      ${meta.versionName} (${meta.versionCode})`,
+    `minSdk:       ${meta.minSdk || 'unspecified'}`,
+    `abis:         ${(meta.abis || []).join(', ') || 'none (pure Java/Kotlin)'}`,
+    `size:         ${(meta.sizeBytes / 1048576).toFixed(1)} MB`,
+    `orientation:  ${meta.orientation || 'unspecified'}`,
+    `activity:     ${meta.launchActivity || '(resolved at install time)'}`,
+    `arm-only:     ${armOnly ? 'yes - needs ARM translation on Waydroid (apkstart init --backend waydroid --arm)' : 'no'}`,
+  ];
+  try {
+    const { readSigner, verifyV2 } = require(path.join(ROOT, 'src/core/apksig'));
+    const signer = readSigner(target);
+    const v = verifyV2(target, null);
+    lines.push(`signature:    ${v.ok ? 'v2 valid' : `v2 invalid (${v.reason})`}${signer ? ` · signer ${signer.certSha256.slice(0, 16)}…` : ''}`);
+  } catch (_) { /* signature summary is optional */ }
+  process.stdout.write(`${lines.join('\n')}\n`);
+  return undefined;
+}
+
+/** Stream the application's logcat, so a crash is readable without knowing adb. */
+async function logs(name) {
+  const app = findApp(name);
+  if (!app) throw new Error(`Application not installed: ${name}`);
+  const { runtime } = make();
+  const rt = await runtime.ensure();
+  if (!rt.ok) throw new Error(rt.error || 'runtime unavailable');
+  const pid = String(await rt.client.shell(`pidof ${app.package}`).catch(() => '')).trim();
+  const args = ['-s', rt.serial || '', 'logcat', '-v', 'time'];
+  if (pid) args.push('--pid', pid);
+  const { spawn } = require('child_process');
+  const adb = runtime.adbPath();
+  const child = spawn(adb, args.filter(Boolean), { stdio: 'inherit' });
+  const stop = () => { try { child.kill('SIGINT'); } catch (_) { /* already gone */ } };
+  process.on('SIGINT', stop);
+  process.on('exit', stop);
+  await new Promise((resolve) => { child.on('exit', resolve); child.on('error', () => resolve()); });
+  if (!pid) process.stdout.write('(the application is not running; showing the whole log)\n');
+  return undefined;
+}
+
 function list() {
   const apps = store.getApps();
   if (!apps.length) {
@@ -163,8 +302,26 @@ function init(args) {
   const wanted = at >= 0 ? args[at + 1] : null;
   const backend = wanted || (store.getSettings().runtime || {}).backend
     || (process.platform === 'linux' ? 'waydroid' : 'builtin');
-  process.stdout.write(`Initialising backend: ${backend}\n`);
-  const r = setup.run(backend, (m) => process.stdout.write(`${m}\n`));
+  // --gapps selects the Google Play services system image for the Waydroid
+  // backend. It is forwarded to setup-linux.sh through the environment, so the
+  // flag works through `apkstart init` exactly like WAYDROID_GAPPS=1.
+  const env = {};
+  if (args.includes('--gapps')) {
+    if (backend !== 'waydroid') throw new Error('--gapps applies to the waydroid backend only');
+    env.WAYDROID_GAPPS = '1';
+  }
+  // --arm installs the ARM translation layer (libndk) into the Waydroid
+  // container, without which ARM-only games crash on launch.
+  if (args.includes('--arm')) {
+    if (backend !== 'waydroid') throw new Error('--arm applies to the waydroid backend only');
+    env.WAYDROID_ARM = '1';
+  }
+  const extras = [
+    env.WAYDROID_GAPPS ? 'Google Play services' : '',
+    env.WAYDROID_ARM ? 'ARM translation' : '',
+  ].filter(Boolean).join(' + ');
+  process.stdout.write(`Initialising backend: ${backend}${extras ? ` (${extras})` : ''}\n`);
+  const r = setup.run(backend, (m) => process.stdout.write(`${m}\n`), env);
   if (!r.ok) throw new Error(r.error || 'setup failed');
   return undefined;
 }
@@ -282,6 +439,15 @@ function gui() {
   }
   if (cmd === 'init') return init(argv.slice(1));
   if (cmd === 'install') return globalInstall();
+  if (cmd === 'sync') return sync();
+  if (cmd === 'info') {
+    if (!argv[1]) throw new Error('info needs an APK path');
+    return info(argv[1]);
+  }
+  if (cmd === 'logs') {
+    if (!argv[1]) throw new Error('logs needs an application name');
+    return logs(argv[1]);
+  }
   if (cmd === '--game') {
     if (!argv[1]) throw new Error('--game needs an application name');
     return game(argv[1]);

@@ -10,6 +10,10 @@
 #
 # Optional environment:
 #   WAYDROID_GAPPS=1         initialise the image with Google Play services
+#                            (an existing vanilla image is re-initialised;
+#                            application data under /data is preserved)
+#   WAYDROID_ARM=1           install the libndk ARM translation layer so
+#                            ARM-only games run on the x86_64 container
 #   APKSTART_SKIP_CONTROLS=1 skip the keyboard-to-touch game controls (key2touch)
 #   APKSTART_ASSUME_YES=1    do not stop on the Wayland check
 set -uo pipefail
@@ -158,7 +162,21 @@ if [ ! -f /var/lib/waydroid/images/system.img ] && [ ! -f /usr/share/waydroid-ex
     runroot waydroid init
   fi
 else
-  note "Android image already initialised."
+  if [ "${WAYDROID_GAPPS:-}" = "1" ]; then
+    # Vendor type comes from the -s option used at init time; GAPPS means the
+    # Google Play services image is already in place.
+    VENDOR="$(runroot waydroid status 2>/dev/null | grep -i 'Vendor type' | head -1)"
+    if printf '%s' "$VENDOR" | grep -qi 'GAPPS'; then
+      note "Google Play services image already initialised."
+    else
+      say "Installing the Google Play services (GAPPS) system image"
+      note "Replaces the system and vendor images; installed applications and"
+      note "their data under /data are preserved."
+      runroot waydroid init -f -s GAPPS || die "waydroid init -f -s GAPPS failed."
+    fi
+  else
+    note "Android image already initialised."
+  fi
 fi
 
 # ---------------------------------------------------------------- session
@@ -187,6 +205,117 @@ if [ "$current" != "true" ]; then
   asuser waydroid session stop >/dev/null 2>&1 || true
   sleep 2
   start_session || die "The Waydroid session did not restart."
+fi
+
+# ---------------------------------------------------------------- arm translation
+# The x86_64 Waydroid image cannot execute ARM code, so ARM-only applications
+# (most games ship ARM-native Unity libraries) crash instantly with
+# "Failed to load libmain.so". libndk_translation, Google's native bridge as
+# used by the Android Studio emulators, adds arm64 and arm translation. It is
+# installed through Waydroid's official overlay, so removing
+# /var/lib/waydroid/overlay undoes it. Pinned prebuilt archives only.
+if [ "${WAYDROID_ARM:-}" = "1" ]; then
+  say "Installing ARM translation (libndk)"
+  if [ "$(uname -m)" != "x86_64" ]; then
+    note "Skipped: the host CPU is $(uname -m); ARM translation applies to x86_64 containers."
+  elif [ -f /var/lib/waydroid/overlay/system/lib64/libndk_translation.so ] \
+    || [ -f /var/lib/waydroid/overlay/system/lib/libndk_translation.so ]; then
+    note "Already installed."
+  else
+    PROP_FILE="/var/lib/waydroid/waydroid_base.prop"
+    ANDROID_VERSION="11"
+    grep -q 'lineage-20' "$PROP_FILE" 2>/dev/null && ANDROID_VERSION="13"
+    note "Detected Android $ANDROID_VERSION image."
+    case "$ANDROID_VERSION" in
+      11) NDK_URL="https://github.com/supremegamers/vendor_google_proprietary_ndk_translation-prebuilt/archive/9324a8914b649b885dad6f2bfd14a67e5d1520bf.zip" ;;
+      13) NDK_URL="https://github.com/supremegamers/vendor_google_proprietary_ndk_translation-prebuilt/archive/68734c52556d3d7a6db34c603dd9276915c29f2f.zip" ;;
+      *) die "Unsupported Android version for ARM translation." ;;
+    esac
+    NDK_DIR="$(mktemp -d "$TMP_DIR/ndk.XXXXXX")"
+    (cd "$NDK_DIR" && curl -fsSL -o libndk.zip "$NDK_URL" && unzip -q libndk.zip) \
+      || die "Could not download libndk_translation from the pinned archive."
+    NDK_PREBUILTS="$(find "$NDK_DIR" -maxdepth 2 -type d -name prebuilts | head -1)"
+    [ -n "$NDK_PREBUILTS" ] || die "The libndk_translation archive did not contain prebuilts/."
+    cat > "$TMP_DIR/ndk-props.txt" <<'EOF'
+ro.product.cpu.abilist=x86_64,x86,arm64-v8a,armeabi-v7a,armeabi
+ro.product.cpu.abilist32=x86,armeabi-v7a,armeabi
+ro.product.cpu.abilist64=x86_64,arm64-v8a
+ro.dalvik.vm.native.bridge=libndk_translation.so
+ro.enable.native.bridge.exec=1
+ro.vendor.enable.native.bridge.exec=1
+ro.vendor.enable.native.bridge.exec64=1
+ro.dalvik.vm.isa.arm=x86
+ro.dalvik.vm.isa.arm64=x86_64
+EOF
+    asuser waydroid session stop >/dev/null 2>&1 || true
+    runroot mkdir -p /var/lib/waydroid/overlay/system
+    runroot cp -r "$NDK_PREBUILTS"/. /var/lib/waydroid/overlay/system/
+    runroot sed -i -E '/^(ro\.product\.cpu\.abilist|ro\.product\.cpu\.abilist32|ro\.product\.cpu\.abilist64|ro\.dalvik\.vm\.native\.bridge|ro\.enable\.native\.bridge\.exec|ro\.vendor\.enable\.native\.bridge\.exec|ro\.vendor\.enable\.native\.bridge\.exec64|ro\.dalvik\.vm\.isa\.arm|ro\.dalvik\.vm\.isa\.arm64)=/d' "$PROP_FILE"
+    runroot tee -a "$PROP_FILE" < "$TMP_DIR/ndk-props.txt" >/dev/null
+    note "Restarting the container so the native bridge loads."
+    runroot systemctl restart waydroid-container 2>/dev/null \
+      || runroot waydroid container restart >/dev/null 2>&1 || true
+    sleep 3
+    start_session || die "The Waydroid session did not start after enabling ARM translation."
+  fi
+fi
+
+# ---------------------------------------------------------------- network
+# A container whose host-side networking is broken still launches apps fine;
+# the only symptom is every app reporting it is offline. Verify end to end and
+# repair the two host-side causes seen in the field: missing ip_forward and a
+# dead waydroid-container service (which owns the waydroid0 bridge and NAT).
+say "Verifying container networking"
+if [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" != "1" ]; then
+  note "Enabling IPv4 forwarding."
+  runroot sysctl -w net.ipv4.ip_forward=1 >/dev/null
+  printf 'net.ipv4.ip_forward = 1\n' > "$TMP_DIR/99-apkstart-waydroid.conf"
+  runroot install -m 444 "$TMP_DIR/99-apkstart-waydroid.conf" /etc/sysctl.d/99-apkstart-waydroid.conf
+fi
+
+guest_online() {
+  ADB_BIN="$(command -v adb || true)"
+  [ -z "$ADB_BIN" ] && [ -x "$USER_HOME/.local/share/apkstart/runtime/platform-tools/adb" ] \
+    && ADB_BIN="$USER_HOME/.local/share/apkstart/runtime/platform-tools/adb"
+  [ -n "$ADB_BIN" ] || { note "adb not found; skipping the in-guest check."; return 0; }
+  IP="$(asuser waydroid status 2>/dev/null | grep -i 'IP address' | head -1 | tr -d '\t' | awk '{print $NF}')"
+  [ -n "$IP" ] || return 0
+  asuser "$ADB_BIN" connect "$IP:5555" >/dev/null 2>&1 || true
+  asuser "$ADB_BIN" -s "$IP:5555" shell ping -c 1 -W 3 8.8.8.8 2>/dev/null | grep -q '1 received'
+}
+
+if ip link show waydroid0 >/dev/null 2>&1 && guest_online; then
+  note "The container reaches the internet."
+else
+  note "Container networking is broken; restarting the waydroid-container service."
+  runroot systemctl restart waydroid-container 2>/dev/null || runroot waydroid container restart >/dev/null 2>&1 || true
+  sleep 3
+  if session_running; then :; else start_session || true; fi
+  if ip link show waydroid0 >/dev/null 2>&1 && guest_online; then
+    note "The container reaches the internet again."
+  else
+    note "Still offline. Check that the firewall forwards traffic from waydroid0"
+    note "and, where the host uses nftables with older Waydroid packages, set"
+    note "LXC_USE_NFT=\"false\" in /etc/waydroid/waydroid.conf (or the packaged"
+    note "equivalent) and restart waydroid-container once more."
+  fi
+fi
+
+# ---------------------------------------------------------------- google
+if [ "${WAYDROID_GAPPS:-}" = "1" ]; then
+  say "Google Play services registration"
+  # Google blocks sign-in on uncertified devices; the device ID from the
+  # gservices database registers it (https://docs.waydro.id/faq/google-play-certification).
+  ANDROID_ID="$(runroot waydroid shell -- sh -c "sqlite3 /data/data/com.google.android.gsf/databases/gservices.db 'select value from main where name = \"android_id\";'" 2>/dev/null | tr -dc '0-9' | head -c 32)"
+  if [ -n "$ANDROID_ID" ]; then
+    note "Your Android device ID: $ANDROID_ID"
+    note "Sign in at https://www.google.com/android/uncertified/ with this ID,"
+    note "wait a few minutes, then run: waydroid session stop && waydroid session start"
+  else
+    note "Could not read the device ID yet (the container may still be booting)."
+    note "Retry later with:"
+    note "  sudo waydroid shell -- sh -c \"sqlite3 /data/data/com.google.android.gsf/databases/gservices.db 'select value from main where name = \\\"android_id\\\";'\""
+  fi
 fi
 
 # ---------------------------------------------------------------- game controls

@@ -49,6 +49,25 @@ function portableAtl() {
   return fs.existsSync(bin) ? bin : null;
 }
 
+/**
+ * Whether the libndk ARM translation layer is installed in the Waydroid
+ * container. The overlay and the base prop file are world-readable, so this
+ * needs no root. Both must be present: libraries without the native-bridge
+ * property do nothing, and the property without the libraries keeps the
+ * container from booting.
+ */
+function waydroidArm() {
+  if (process.platform !== 'linux') return false;
+  const lib = ['/var/lib/waydroid/overlay/system/lib64/libndk_translation.so',
+    '/var/lib/waydroid/overlay/system/lib/libndk_translation.so']
+    .some((f) => fs.existsSync(f));
+  let prop = false;
+  try {
+    prop = /libndk_translation\.so/.test(fs.readFileSync('/var/lib/waydroid/waydroid_base.prop', 'utf8'));
+  } catch (_) { prop = false; }
+  return lib && prop;
+}
+
 function check() {
   // sudoers drop-ins are root-only; sudo -l reports the effective grants.
   const dir = spawnSync('sudo', ['-n', '-l'], { encoding: 'utf8' });
@@ -56,6 +75,7 @@ function check() {
   return {
     platform: process.platform,
     waydroid: which('waydroid') || null,
+    waydroidArm: waydroidArm(),
     key2touch: which('key2touch') || null,
     atl: which('android-translation-layer') || portableAtl(),
     sudoers: {
@@ -66,7 +86,7 @@ function check() {
   };
 }
 
-function run(id, onLog = () => {}) {
+function run(id, onLog = () => {}, env = {}) {
   const setup = SETUPS[id];
   if (!setup) return { ok: false, error: `No setup module for backend "${id}"` };
   if (!setup.script) {
@@ -75,7 +95,7 @@ function run(id, onLog = () => {}) {
   }
   if (!fs.existsSync(setup.script)) return { ok: false, error: `Setup script missing: ${setup.script}` };
   onLog(`Running ${setup.script}`);
-  const r = spawnSync('bash', [setup.script], { stdio: 'inherit', env: process.env });
+  const r = spawnSync('bash', [setup.script], { stdio: 'inherit', env: { ...process.env, ...env } });
   return { ok: !r.error && r.status === 0, error: r.error ? r.error.message : '' };
 }
 
