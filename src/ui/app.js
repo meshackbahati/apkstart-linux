@@ -1094,9 +1094,8 @@ function fillSettings(s) {
   if ($('setRenderSize')) $('setRenderSize').value = eng.renderSize || 'auto';
   if ($('setDataGB')) $('setDataGB').value = String(Number(eng.dataPartitionGB || 0));
   if ($('setDnsPreset')) {
-    // 0.6.4 前的配置只有布尔 fastDns：true -> cn，false -> off。
-    const legacyOff = eng.fastDns === false;
-    $('setDnsPreset').value = eng.dnsPreset || (legacyOff ? 'off' : 'cn');
+    // 0.6.4 前的配置只有布尔 fastDns；0.7.0 起缺省都是 off（主机解析器）。
+    $('setDnsPreset').value = eng.dnsPreset || 'off';
   }
   if ($('setLocale')) $('setLocale').value = eng.locale || 'zh-CN';
   if ($('setChineseIme')) $('setChineseIme').checked = eng.chineseIme !== false;
@@ -2363,6 +2362,31 @@ function bindEvents() {
   };
   $('btnInstall').addEventListener('click', pick);
   $('btnInstall2').addEventListener('click', pick);
+
+  // 同步容器应用：把 Uptodown / F-Droid 这类容器内商店装的应用收进列表。
+  // 收进来之后就有记录、有桌面图标、能停能删 —— 「装了却看不见」从此有解。
+  const btnSyncApps = $('btnSync');
+  if (btnSyncApps) btnSyncApps.addEventListener('click', async () => {
+    btnSyncApps.disabled = true;
+    try {
+      const r = await api.syncApps();
+      if (r && r.ok) {
+        const n = (r.adopted || []).length;
+        toast({
+          title: n ? `已收进 ${n} 个应用` : '没有新应用',
+          body: n ? '已生成桌面图标，可在列表中启动、停止和卸载。' : '容器里的应用都已在列表中。',
+          type: 'ok',
+        });
+      } else {
+        toast({ title: '同步失败', body: (r && r.error) || '未知错误', type: 'error' });
+      }
+    } catch (e) {
+      toast({ title: '同步失败', body: e.message, type: 'error' });
+    } finally {
+      btnSyncApps.disabled = false;
+      refreshApps();
+    }
+  });
   // 共享目录入口移到设置里：同步 + 打开都在「文件互通」组内
   const btnSync = $('btnSyncShared');
   if (btnSync) btnSync.addEventListener('click', async () => {

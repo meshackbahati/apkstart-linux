@@ -1161,7 +1161,7 @@ function buildTray() {
 let installBusy = null;   // 正在安装的文件路径：双击 APK 连点会走 second-instance，不能并发装
 let lastInstallErr = { msg: '', at: 0 };
 
-async function runInstall(filePath) {
+async function runInstall(filePath, { openAfter = false } = {}) {
   showWindow();
   // 同一个包正在装（用户连点了几次图标 / 拖了好几次）→ 只提示一次，别重复跑一遍安装
   if (installBusy) {
@@ -1180,6 +1180,10 @@ async function runInstall(filePath) {
     // 新建的桌面图标要让资源管理器立刻刷新，否则用户会以为「没创建快捷方式」
     windowctl.refreshShell().catch(() => {});
     notify('安装完成', `${result.app.label} 已安装${result.app.shortcutPath ? '，桌面快捷方式已创建' : ''}`);
+    // 点击 APK 触发的安装：装完直接打开应用，和用户双击桌面图标的预期一致。
+    if (openAfter && result.app && result.app.package) {
+      runLaunch(result.app.package).catch(() => {});
+    }
     return result;
   } catch (e) {
     send('install:error', { message: e.message, file: filePath });
@@ -1641,6 +1645,18 @@ function registerIpc() {
         shortcutExists: a.shortcutPath ? fs.existsSync(a.shortcutPath) : false,
       }))
       .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.lastLaunchAt || 0) - (a.lastLaunchAt || 0) || a.label.localeCompare(b.label, 'zh'));
+  });
+
+  // Adopt applications installed inside the container (in-container stores)
+  // into ApkStart's records, so they can be launched, stopped and removed
+  // from the same list as everything else.
+  ipcMain.handle('apps:sync', async () => {
+    try {
+      const r = await installer.adoptContainerApps((m) => send('runtime:log', m));
+      return r;
+    } catch (e) {
+      return { ok: false, error: e.message, adopted: [], skipped: [] };
+    }
   });
 
   ipcMain.handle('apk:pick', async () => {
@@ -2888,7 +2904,7 @@ if (!gotLock) {
   app.on('second-instance', (_evt, argv) => {
     const args = parseArgs(argv);
     if (args.launch) { runLaunch(args.launch); return; }
-    if (args.apk) { runInstall(args.apk).catch(() => {}); return; }
+    if (args.apk) { runInstall(args.apk, { openAfter: true }).catch(() => {}); return; }
     showWindow();
   });
 
@@ -3192,7 +3208,7 @@ if (!gotLock) {
     } catch (_) { /* ignore */ }
 
     const args = parseArgs(process.argv);
-    if (args.apk) runInstall(args.apk).catch(() => {});
+    if (args.apk) runInstall(args.apk, { openAfter: true }).catch(() => {});
     else if (args.launch) await runLaunch(args.launch);
     else {
       // 没有直接启动应用：splash 在主窗口 ready 后淡出

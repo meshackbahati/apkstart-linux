@@ -6,6 +6,7 @@ const invoke = (channel, payload) => ipcRenderer.invoke(channel, payload);
 contextBridge.exposeInMainWorld('apkstart', {
   info: () => invoke('app:info'),
   listApps: () => invoke('apps:list'),
+  syncApps: () => invoke('apps:sync'),
   pickApk: () => invoke('apk:pick'),
   parseApk: (p) => invoke('apk:parse', p),
   installApk: (p) => invoke('apk:install', p),
