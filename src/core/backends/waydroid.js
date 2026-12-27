@@ -84,6 +84,7 @@ class WaydroidBackend extends Backend {
     this.adbPath = deps.adbPath || '';
     this.serial = SERIAL;
     this.network = null;
+    this.volume = null;
     this.controls = deps.gameControls || new GameControls();
   }
 
@@ -164,6 +165,34 @@ class WaydroidBackend extends Backend {
     return this.network;
   }
 
+  /**
+   * Align the guest's media stream to its maximum, so that the laptop's volume
+   * keys are the single loudness control. The container ships with its media
+   * volume at a fraction of maximum, which multiplies the host output down
+   * (observed at 5 of 15 on a real install) and is heard as "Android is too
+   * quiet and does not follow the laptop volume".
+   */
+  async alignVolume(onLog = () => {}) {
+    if (!this.adbPath || !this._running) return { ok: true, skipped: true };
+    const out = this.run(this.adbPath, ['-s', this.serial, 'shell', 'dumpsys audio'], { timeout: 10000 });
+    const text = String(out.stdout || '');
+    const section = /- STREAM_MUSIC:[\s\S]*?Max:\s*(\d+)[\s\S]*?streamVolume:(\d+)/.exec(text);
+    if (!section) return { ok: true, skipped: true };
+    const max = Number(section[1]);
+    const current = Number(section[2]);
+    if (!(max > 0) || current >= max) {
+      this.volume = { max, current: Math.max(current, max) };
+      return { ok: true, max, current, aligned: true };
+    }
+    this.run(this.adbPath,
+      ['-s', this.serial, 'shell', `cmd media_session volume --stream 3 --set ${max}`],
+      { timeout: 10000 });
+    onLog(`Android media volume was ${current}/${max}; raised to ${max}/${max} `
+      + 'so the laptop volume controls loudness');
+    this.volume = { max, current: max, raised: true };
+    return this.volume;
+  }
+
   async ensure({ onLog = () => {} } = {}) {
     await this._unfreezeIfNeeded(onLog);
     const check = await this.check();
@@ -207,8 +236,12 @@ class WaydroidBackend extends Backend {
     this.adbPath = adbPath;
     this._running = true;
     this.serial = serial;
+    // Sound must follow the laptop: raise the guest media stream to maximum
+    // before anything else, so a launch never plays at a fraction of the
+    // host's volume.
+    await this.alignVolume(onLog).catch(() => {});
     const network = await this.checkNetwork(onLog);
-    return { ok: true, serial, adbPath, reused: true, engine: 'waydroid', network };
+    return { ok: true, serial, adbPath, reused: true, engine: 'waydroid', network, volume: this.volume };
   }
 
   _findAdb() {
@@ -320,7 +353,7 @@ class WaydroidBackend extends Backend {
     return {
       backend: this.id, serial: this.serial, adbPath: this.adbPath,
       startedByUs: this._startedByUs, network: this.network || null,
-      armTranslation: this.hasArmTranslation(),
+      armTranslation: this.hasArmTranslation(), volume: this.volume || null,
     };
   }
 }

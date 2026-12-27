@@ -187,6 +187,49 @@ function makeBackend(overrides = {}) {
     assert.ok(!calls.some((c) => c.includes('abilist')), 'the ABI probe must not run for x86 apps');
   });
 
+  await test('alignVolume raises a low media stream to the maximum', async () => {
+    const { backend } = makeBackend({
+      replies: {
+        'dumpsys audio': {
+          ok: true,
+          stdout: '- STREAM_MUSIC:\n   Muted: false\n   Min: 0\n   Max: 15\n   streamVolume:5\n',
+          stderr: '',
+        },
+      },
+    });
+    await backend.ensure();
+    const logs = [];
+    const r = await backend.alignVolume((m) => logs.push(m));
+    assert.deepEqual(r, { max: 15, current: 15, raised: true });
+    assert.ok(logs.some((m) => /was 5\/15/.test(m)));
+    assert.deepEqual(backend.diagnose().volume, { max: 15, current: 15, raised: true });
+  });
+
+  await test('alignVolume leaves an already maximal stream untouched', async () => {
+    const { backend, calls } = makeBackend({
+      replies: {
+        'dumpsys audio': {
+          ok: true,
+          stdout: '- STREAM_MUSIC:\n   Max: 15\n   streamVolume:15\n',
+          stderr: '',
+        },
+      },
+    });
+    await backend.ensure();
+    const r = await backend.alignVolume();
+    assert.equal(r.aligned, true);
+    assert.ok(!calls.some((c) => c.includes('media_session')), 'must not write when already maximal');
+  });
+
+  await test('alignVolume skips when the audio state cannot be read', async () => {
+    const { backend } = makeBackend({
+      replies: { 'dumpsys audio': { ok: false, stdout: '', stderr: '' } },
+    });
+    await backend.ensure();
+    const r = await backend.alignVolume();
+    assert.deepEqual(r, { ok: true, skipped: true });
+  });
+
   console.log('\n[Backend registry]');
 
   await test('explicit selection returns Waydroid; without Waydroid the default is builtin', () => {
