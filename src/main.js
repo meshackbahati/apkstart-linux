@@ -974,7 +974,13 @@ function notify(title, body) {
   if (store.getSettings().notifyOnInstall === false) return;
   try {
     const { Notification } = require('electron');
-    if (Notification.isSupported()) new Notification({ title, body, icon: nativeImage.createFromBuffer(ICON_PNG) }).show();
+    // System notifications escape the renderer, whose i18n overlay only
+    // translates the DOM, so titles and bodies are translated here with the
+    // shared table the overlay and the CLI also use.
+    const { translate } = require('./core/strings');
+    if (Notification.isSupported()) {
+      new Notification({ title: translate(title), body: translate(body), icon: nativeImage.createFromBuffer(ICON_PNG) }).show();
+    }
   } catch (_) { /* ignore */ }
 }
 
