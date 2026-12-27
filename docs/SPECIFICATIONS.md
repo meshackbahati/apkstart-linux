@@ -1,6 +1,6 @@
 # Specifications and limitations
 
-This document describes the current Linux build (version 0.7.0) and its measured limits.
+This document describes the current Linux build (version 0.7.1) and its measured limits.
 
 ## Host requirements
 
