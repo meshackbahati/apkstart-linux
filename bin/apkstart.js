@@ -122,12 +122,15 @@ Usage:
   apkstart --stop <app>                 stop a running application
   apkstart --uninstall <app>            remove an application, its data and its launchers
   apkstart --backend <builtin|waydroid|atl> select the runtime backend
-  apkstart init [--backend <id>] [--gapps] [--arm]
+  apkstart init [--backend <id>] [--gapps] [--arm] [--bluetooth]
                                         install and configure that backend;
                                         --gapps (waydroid) installs the Google
                                         Play services system image; --arm
                                         installs ARM translation so ARM-only
-                                        games run on the x86_64 container
+                                        games run on the x86_64 container;
+                                        --bluetooth passes a USB Bluetooth
+                                        dongle to the container so apps get a
+                                        real Bluetooth controller
   apkstart init --check                 report what is installed
   apkstart install                      install apkstart globally and initialise
   apkstart --start-runtime              start the selected runtime now
@@ -325,9 +328,17 @@ function init(args) {
     if (backend !== 'waydroid') throw new Error('--arm applies to the waydroid backend only');
     env.WAYDROID_ARM = '1';
   }
+  // --bluetooth passes a USB Bluetooth dongle into the Waydroid container,
+  // which is the only way Android applications get a Bluetooth controller:
+  // the host's internal adapter cannot be shared with the container.
+  if (args.includes('--bluetooth')) {
+    if (backend !== 'waydroid') throw new Error('--bluetooth applies to the waydroid backend only');
+    env.WAYDROID_BT = '1';
+  }
   const extras = [
     env.WAYDROID_GAPPS ? 'Google Play services' : '',
     env.WAYDROID_ARM ? 'ARM translation' : '',
+    env.WAYDROID_BT ? 'Bluetooth passthrough' : '',
   ].filter(Boolean).join(' + ');
   process.stdout.write(`Initialising backend: ${backend}${extras ? ` (${extras})` : ''}\n`);
   const r = setup.run(backend, (m) => process.stdout.write(`${m}\n`), env);

@@ -14,6 +14,8 @@
 #                            application data under /data is preserved)
 #   WAYDROID_ARM=1           install the libndk ARM translation layer so
 #                            ARM-only games run on the x86_64 container
+#   WAYDROID_BT=1            pass a USB Bluetooth dongle to the container
+#                            (see the bluetooth section below)
 #   APKSTART_SKIP_CONTROLS=1 skip the keyboard-to-touch game controls (key2touch)
 #   APKSTART_ASSUME_YES=1    do not stop on the Wayland check
 set -uo pipefail
@@ -315,6 +317,65 @@ if [ "${WAYDROID_GAPPS:-}" = "1" ]; then
     note "Could not read the device ID yet (the container may still be booting)."
     note "Retry later with:"
     note "  sudo waydroid shell -- sh -c \"sqlite3 /data/data/com.google.android.gsf/databases/gservices.db 'select value from main where name = \\\"android_id\\\";'\""
+  fi
+fi
+
+# ---------------------------------------------------------------- bluetooth
+# The container has no Bluetooth stack of its own, and the host's internal
+# adapter cannot be shared because BlueZ owns it exclusively. A dedicated USB
+# Bluetooth dongle can: this step installs the USB host feature permission
+# into the vendor overlay and bind-mounts a detected removable Bluetooth
+# dongle into the container through the LXC config, which is the
+# community-verified method (Waydroid issue #155). Officially unsupported by
+# Waydroid; requires a dongle, which costs little.
+if [ "${WAYDROID_BT:-}" = "1" ]; then
+  say "Bluetooth: USB host permissions and dongle passthrough"
+  PERM_DIR="/var/lib/waydroid/overlay/vendor/etc/permissions"
+  if [ -f "$PERM_DIR/android.hardware.usb.host.xml" ]; then
+    note "USB host feature already installed."
+  else
+    printf '<permissions><feature name="android.hardware.usb.host"/></permissions>\n' \
+      > "$TMP_DIR/android.hardware.usb.host.xml"
+    runroot mkdir -p "$PERM_DIR"
+    runroot install -m 644 "$TMP_DIR/android.hardware.usb.host.xml" \
+      "$PERM_DIR/android.hardware.usb.host.xml"
+    note "Installed android.hardware.usb.host into the vendor overlay."
+  fi
+  # Removable (dongle) Bluetooth-class device, excluding the internal adapter,
+  # which sysfs reports as fixed. bDeviceClass e0 is Wireless Controller.
+  BT_DEVPATH=""
+  for d in /sys/bus/usb/devices/*/; do
+    [ -f "$d/bDeviceClass" ] || continue
+    [ "$(cat "$d/bDeviceClass")" = "e0" ] || continue
+    [ "$(cat "$d/removable" 2>/dev/null)" = "removable" ] || continue
+    BT_DEVPATH="$d"
+    break
+  done
+  LXC_CONFIG="/var/lib/waydroid/lxc/waydroid/config"
+  if [ -z "$BT_DEVPATH" ]; then
+    note "No USB Bluetooth dongle found. Plug one in (a cheap one is enough),"
+    note "then rerun: apkstart init --backend waydroid --bluetooth"
+  else
+    BUS="$(cat "$BT_DEVPATH/busnum")"
+    DEV="$(cat "$BT_DEVPATH/devnum")"
+    BUSHEX="$(printf '%02x' "$BUS")"
+    DEVHEX="$(printf '%02x' "$DEV")"
+    MOUNT_LINE="lxc.mount.entry = /dev/bus/usb/$BUSHEX/$DEVHEX dev/bus/usb/$BUSHEX/$DEVHEX none bind,optional,create=file 0 0"
+    ALLOW_LINE="lxc.cgroup2.devices.allow = c 189:* rwm"
+    if grep -qF "/dev/bus/usb/$BUSHEX/$DEVHEX" "$LXC_CONFIG" 2>/dev/null; then
+      note "Dongle bus/usb/$BUSHEX/$DEVHEX is already passed to the container."
+    else
+      printf '%s\n%s\n' "$MOUNT_LINE" "$ALLOW_LINE" > "$TMP_DIR/bt-lxc.conf"
+      runroot sh -c "cat '$TMP_DIR/bt-lxc.conf' >> '$LXC_CONFIG'"
+      note "Passed dongle bus/usb/$BUSHEX/$DEVHEX to the container."
+    fi
+    note "The host must not claim the dongle: if bluetoothd pairs it, unplug it"
+    note "and plug it back after this step. Restarting the container now."
+    asuser waydroid session stop >/dev/null 2>&1 || true
+    runroot systemctl restart waydroid-container 2>/dev/null \
+      || runroot waydroid container restart >/dev/null 2>&1 || true
+    sleep 3
+    start_session || note "The session did not restart; run: waydroid session start"
   fi
 fi
 
