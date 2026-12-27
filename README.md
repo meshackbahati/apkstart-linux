@@ -51,6 +51,13 @@ Enable **Associate .apk files** in settings, then double-click an APK. See
 - Developer workflow without adb: `apkstart info <apk>` for an offline summary
   before installing, `apkstart logs <app>` to read a crash, and file-manager
   clicks that install straight into a visible window.
+- Sound follows the laptop: the guest media stream is aligned to its maximum
+  on every start, so the laptop's volume keys are the single loudness control
+  instead of fighting a second volume slider inside Android.
+- `apkstart init --backend waydroid --bluetooth` passes a dedicated USB
+  Bluetooth dongle to the container (USB host permission plus an LXC device
+  mount), which is the only way Android apps get a real Bluetooth controller:
+  the host's internal adapter is owned by BlueZ and cannot be shared.
 - ARM-only games run on the Waydroid container through the libndk translation
   layer (`apkstart init --backend waydroid --arm`); installing an ARM-only app
   without it explains the crash and the fix instead of failing silently.

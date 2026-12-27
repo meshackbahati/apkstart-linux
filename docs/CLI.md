@@ -22,7 +22,7 @@ ApkStart is available as a global `apkstart` command after `npm install -g .` or
 | `apkstart --controls status` | Print the current mapping state as JSON |
 | `apkstart --controls edit` | Open the controller layout editor as a desktop application |
 | `apkstart --backend <id>` | Select `waydroid` (recommended on Linux), `builtin` or `atl` |
-| `apkstart init [--backend <id>] [--gapps] [--arm]` | Install and configure the dependencies of that backend; `--gapps` (waydroid) installs the Google Play services image, `--arm` (waydroid) installs the libndk ARM translation layer |
+| `apkstart init [--backend <id>] [--gapps] [--arm] [--bluetooth]` | Install and configure the dependencies of that backend; `--gapps` (waydroid) installs the Google Play services image, `--arm` (waydroid) installs the libndk ARM translation layer, `--bluetooth` (waydroid) passes a USB Bluetooth dongle to the container |
 | `apkstart init --check` | Report what is installed without changing anything |
 | `apkstart verify <file.apk> [--cert SHA256]` | Verify APK v2 signature and optionally pin the signer certificate |
 | `apkstart install` | Install the command globally, register file association and initialise |
