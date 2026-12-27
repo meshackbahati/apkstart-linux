@@ -19,6 +19,9 @@ const { Runtime } = require(path.join(ROOT, 'src/core/engine'));
 const { Installer } = require(path.join(ROOT, 'src/core/installer'));
 const { parseApk } = require(path.join(ROOT, 'src/core/apk'));
 const setup = require(path.join(ROOT, 'src/core/setup'));
+// Core modules report progress and errors in Simplified Chinese; the shared
+// table renders them in English so command line output matches the GUI.
+const { translate } = require(path.join(ROOT, 'src/core/strings'));
 
 /** Append one line to the CLI log so a click-launched install is never silent. */
 function logCli(line) {
@@ -41,10 +44,15 @@ function desktopNotify(title, body) {
 }
 
 /**
- * Hand a click-launched install to the graphical interface, which shows a
- * window, progress and error toasts. Resolves false when no Electron runtime
- * is available, in which case the caller stays headless.
+ * A file-manager click is identified positively, not by the absence of a TTY:
+ * captured shells (CI, scripts, capture wrappers) also have pipe stdio, and
+ * silently handing those to a detached GUI would report success before the
+ * install ran. Desktop environments set DESKTOP_STARTUP_ID or, on Wayland,
+ * XDG_ACTIVATION_TOKEN when launching the handler, so only those delegate.
  */
+function launchedFromDesktop() {
+  return !!(process.env.DESKTOP_STARTUP_ID || process.env.XDG_ACTIVATION_TOKEN);
+}
 function delegateToGui(files) {
   return new Promise((resolve) => {
     const electron = path.join(ROOT, 'node_modules', 'electron', 'dist',
@@ -146,8 +154,9 @@ async function install(argv) {
   }
   // A file-manager click has no terminal: stdout and stderr are discarded, so
   // a 30-90 second install or any failure looks like "nothing happens". Give
-  // the job to the GUI, and only fall back to the headless run below.
-  if (!process.stdout.isTTY) {
+  // the job to the GUI (window, progress, error toasts); captured shells and
+  // terminals stay headless with real output and a real exit code.
+  if (launchedFromDesktop()) {
     logCli(`install (click) ${resolved.map((f) => path.basename(f)).join(' ')}`);
     if (await delegateToGui(resolved)) return undefined;
     logCli('GUI unavailable; running headless install');
@@ -160,13 +169,13 @@ async function install(argv) {
     try {
       // eslint-disable-next-line no-await-in-loop
       await installer.install(file, (p) => {
-        if (p && p.message) process.stdout.write(`  ${p.message}\n`);
+        if (p && p.message) process.stdout.write(`  ${translate(p.message)}\n`);
       }, { force });
       process.stdout.write(`Installed ${meta.package}\n`);
       desktopNotify('APK installed', `${meta.label || meta.package} is ready`);
     } catch (e) {
       logCli(`install failed: ${e && e.message}`);
-      desktopNotify('APK install failed', String((e && e.message) || e).slice(0, 120));
+      desktopNotify('APK install failed', translate(String((e && e.message) || e)).slice(0, 120));
       throw e;
     }
   }
@@ -179,7 +188,7 @@ async function launch(name) {
   const { installer } = make();
   process.stdout.write(`Launching ${app.label || app.package}\n`);
   await installer.launch(app.package, {
-    onLog: (m) => process.stdout.write(`  ${m}\n`),
+    onLog: (m) => process.stdout.write(`  ${translate(m)}\n`),
   });
 }
 
@@ -457,6 +466,6 @@ function gui() {
   if (cmd.startsWith('--')) throw new Error(`Unknown option: ${cmd}`);
   return launch(cmd);
 })().catch((e) => {
-  process.stderr.write(`error: ${e && e.message ? e.message : e}\n`);
+  process.stderr.write(`error: ${translate(e && e.message ? e.message : e)}\n`);
   process.exitCode = 1;
 });
